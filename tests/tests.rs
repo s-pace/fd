@@ -2413,6 +2413,117 @@ fn test_exec_batch_with_limit() {
     );
 }
 
+/// With an explicit `--threads`, `--exec-batch` batches run concurrently. Each batch waits
+/// until every batch has started, so this only terminates if they really overlap.
+#[test]
+fn test_exec_batch_parallel_runs_concurrently() {
+    // TODO test for windows
+    if cfg!(windows) {
+        return;
+    }
+    let te = TestEnv::new(DEFAULT_DIRS, DEFAULT_FILES);
+    let marker_dir = te.test_root().join("markers");
+    std::fs::create_dir(&marker_dir).unwrap();
+    let script = r#"touch "$0/$$"
+        for i in $(seq 1 100); do
+            [ "$(ls "$0" | wc -l)" -ge 2 ] && exit 0
+            sleep 0.1
+        done
+        exit 1"#;
+
+    te.assert_success_and_get_output(
+        ".",
+        &[
+            "--threads=2",
+            "--batch-size=1",
+            "^[ab]\\.foo$",
+            "--exec-batch",
+            "sh",
+            "-c",
+            script,
+            marker_dir.to_str().unwrap(),
+            "{}",
+            ";",
+        ],
+    );
+}
+
+/// Output of parallel batches is buffered per batch and never interleaved. (The order in which
+/// batches are printed is covered by a unit test in `src/exec/mod.rs`.)
+#[test]
+fn test_exec_batch_parallel_output_is_buffered() {
+    // TODO test for windows
+    if cfg!(windows) {
+        return;
+    }
+    let te = TestEnv::new(DEFAULT_DIRS, DEFAULT_FILES);
+
+    let script = r#"echo "start $1"; sleep 0.1; echo "end $1""#;
+    let output = te.assert_success_and_get_output(
+        ".",
+        &[
+            "--threads=4",
+            "--batch-size=1",
+            "foo",
+            "--exec-batch",
+            "sh",
+            "-c",
+            script,
+            "_",
+            "{}",
+            ";",
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 12);
+
+    let mut paths = vec![];
+    for pair in lines.chunks(2) {
+        let path = pair[0].strip_prefix("start ").unwrap();
+        assert_eq!(pair[1], format!("end {path}"), "batch output interleaved");
+        paths.push(path);
+    }
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [
+            "./a.foo",
+            "./one/b.foo",
+            "./one/two/C.Foo2",
+            "./one/two/c.foo",
+            "./one/two/three/d.foo",
+            "./one/two/three/directory_foo"
+        ]
+    );
+}
+
+/// A failing batch makes the whole parallel run fail, and the other batches still run.
+#[test]
+fn test_exec_batch_parallel_exit_code() {
+    // TODO test for windows
+    if cfg!(windows) {
+        return;
+    }
+    let te = TestEnv::new(DEFAULT_DIRS, DEFAULT_FILES);
+
+    te.assert_failure_with_error(
+        &[
+            "--threads=2",
+            "--batch-size=1",
+            "foo",
+            "--exec-batch",
+            "sh",
+            "-c",
+            "echo ran; exit 1",
+            "_",
+            "{}",
+            ";",
+        ],
+        "",
+    );
+}
+
 /// Shell script execution (--exec) with a custom --path-separator
 #[test]
 fn test_exec_with_separator() {

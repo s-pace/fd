@@ -58,6 +58,10 @@ pub struct Config {
     /// The number of threads to use.
     pub threads: usize,
 
+    /// Whether `--exec-batch` batches may run concurrently. Only true when
+    /// `--threads` was given explicitly with a value greater than one.
+    pub parallel_batches: bool,
+
     /// If true, the program doesn't print anything and will instead return an exit code of 0
     /// if there's at least one match. Otherwise, the exit code will be 1.
     pub quiet: bool,

@@ -502,6 +502,14 @@ once, with all search results as arguments.
 
 The order of the arguments is non-deterministic and should not be relied upon.
 
+If the command line would become too long, or more results than \-\-batch-size are found,
+.I command
+is run multiple times. By default these runs are sequential and share the terminal. If
+\-\-threads is given explicitly with a value greater than 1, up to that many runs are executed in
+parallel instead. In that case the output of each run is buffered until it finishes and then
+printed in the order the runs were started, so it is never interleaved. Standard input is not
+available to the command in parallel mode.
+
 This uses the same placeholders as "\-\-format" and "\-\-exec", but instead of expanding
 once per command invocation each argument containing a placeholder is expanding for every
 file in a batch and passed as separate arguments.
@@ -532,7 +540,8 @@ Examples:
 Maximum number of arguments to pass to the command given with -X. If the number of results is
 greater than the given size, the command given with -X is run again with remaining arguments. A
 batch size of zero means there is no limit (default), but note that batching might still happen
-due to OS restrictions on the maximum length of command lines.
+due to OS restrictions on the maximum length of command lines. Together with an explicit
+\-\-threads value greater than 1, the batches are run in parallel.
 .SH PATTERN SYNTAX
 The regular expression syntax used by fd is documented here:
 

@@ -1,20 +1,24 @@
 mod command;
 mod job;
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::iter;
+use std::mem;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
+use std::thread;
 
 use anyhow::{Result, bail};
 use argmax::Command;
+use crossbeam_channel::{bounded, unbounded};
 
 use crate::exec::command::OutputBuffer;
 use crate::exit_codes::{ExitCode, merge_exitcodes};
 use crate::fmt::{FormatTemplate, Token};
 
-use self::command::{execute_commands, handle_cmd_error};
+use self::command::{execute_commands, handle_cmd_error, write_output};
 pub use self::job::{batch, job};
 
 /// Execution mode of the command
@@ -87,37 +91,155 @@ impl CommandSet {
         execute_commands(commands, OutputBuffer::new(null_separator), buffer_output)
     }
 
-    pub fn execute_batch<I>(&self, paths: I, limit: usize, path_separator: Option<&str>) -> ExitCode
+    /// Run the command(s) with batches of `paths`.
+    ///
+    /// With `parallelism` of one (the default), each batch is run to completion before the next
+    /// one is assembled and output is passed straight through to the terminal. With a larger
+    /// value, up to that many batches run concurrently; their output is buffered and printed in
+    /// the order in which the batches were assembled, never interleaved.
+    pub fn execute_batch<I>(
+        &self,
+        paths: I,
+        limit: usize,
+        path_separator: Option<&str>,
+        parallelism: usize,
+    ) -> ExitCode
     where
         I: Iterator<Item = PathBuf>,
     {
+        let parallel = parallelism > 1;
         let builders: io::Result<Vec<_>> = self
             .commands
             .iter()
-            .map(|c| CommandBuilder::new(c, limit))
+            .map(|c| CommandBuilder::new(c, limit, parallel))
             .collect();
 
-        match builders {
-            Ok(mut builders) => {
-                for path in paths {
-                    for builder in &mut builders {
-                        if let Err(e) = builder.push(&path, path_separator) {
-                            return handle_cmd_error(Some(&builder.cmd), e);
+        let mut builders = match builders {
+            Ok(builders) => builders,
+            Err(e) => return handle_cmd_error(None, e),
+        };
+
+        if parallel {
+            return execute_batches_parallel(
+                &mut builders,
+                paths,
+                path_separator,
+                parallelism,
+                write_output,
+            );
+        }
+
+        for path in paths {
+            for builder in &mut builders {
+                let res = builder.push(&path, path_separator);
+                if let Err(e) = res.and_then(|cmd| builder.run(cmd)) {
+                    return handle_cmd_error(Some(&builder.cmd), e);
+                }
+            }
+        }
+
+        for builder in &mut builders {
+            let res = builder.finish();
+            if let Err(e) = res.and_then(|cmd| builder.run(cmd)) {
+                return handle_cmd_error(Some(&builder.cmd), e);
+            }
+        }
+
+        merge_exitcodes(builders.iter().map(|b| b.exit_code()))
+    }
+}
+
+/// Assemble batches on the calling thread and run them on `threads` worker threads. A printer
+/// thread writes each batch's captured output in assembly order.
+fn execute_batches_parallel<I>(
+    builders: &mut [CommandBuilder],
+    paths: I,
+    path_separator: Option<&str>,
+    threads: usize,
+    emit: impl FnMut(&Output) + Send,
+) -> ExitCode
+where
+    I: Iterator<Item = PathBuf>,
+{
+    let mut emit = emit;
+    type Finished = (usize, io::Result<Output>, Command);
+    let (job_tx, job_rx) = bounded::<(usize, Command)>(threads);
+    let (done_tx, done_rx) = unbounded::<Finished>();
+
+    thread::scope(|scope| {
+        let printer = scope.spawn(move || {
+            let mut pending = BTreeMap::new();
+            let mut next = 0;
+            let mut code = ExitCode::Success;
+            for (seq, result, cmd) in done_rx {
+                pending.insert(seq, (result, cmd));
+                while let Some((result, cmd)) = pending.remove(&next) {
+                    next += 1;
+                    let batch_code = match result {
+                        Ok(output) => {
+                            emit(&output);
+                            if output.status.success() {
+                                ExitCode::Success
+                            } else {
+                                ExitCode::GeneralError
+                            }
+                        }
+                        Err(e) => handle_cmd_error(Some(&cmd), e),
+                    };
+                    code = merge_exitcodes([code, batch_code]);
+                }
+            }
+            code
+        });
+
+        for _ in 0..threads {
+            let job_rx = job_rx.clone();
+            let done_tx = done_tx.clone();
+            scope.spawn(move || {
+                for (seq, mut cmd) in job_rx {
+                    let result = cmd.output();
+                    if done_tx.send((seq, result, cmd)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(job_rx);
+        drop(done_tx);
+
+        let mut seq = 0;
+        let mut dispatch = |cmd: Option<Command>| {
+            if let Some(cmd) = cmd {
+                let _ = job_tx.send((seq, cmd));
+                seq += 1;
+            }
+        };
+        let mut code = ExitCode::Success;
+        'outer: {
+            for path in paths {
+                for builder in builders.iter_mut() {
+                    match builder.push(&path, path_separator) {
+                        Ok(cmd) => dispatch(cmd),
+                        Err(e) => {
+                            code = handle_cmd_error(Some(&builder.cmd), e);
+                            break 'outer;
                         }
                     }
                 }
-
-                for builder in &mut builders {
-                    if let Err(e) = builder.finish() {
-                        return handle_cmd_error(Some(&builder.cmd), e);
+            }
+            for builder in builders.iter_mut() {
+                match builder.finish() {
+                    Ok(cmd) => dispatch(cmd),
+                    Err(e) => {
+                        code = handle_cmd_error(Some(&builder.cmd), e);
+                        break 'outer;
                     }
                 }
-
-                merge_exitcodes(builders.iter().map(|b| b.exit_code()))
             }
-            Err(e) => handle_cmd_error(None, e),
         }
-    }
+        drop(job_tx);
+        merge_exitcodes([code, printer.join().unwrap()])
+    })
 }
 
 /// Represents a multi-exec command as it is built.
@@ -129,11 +251,13 @@ struct CommandBuilder {
     cmd: Command,
     count: usize,
     limit: usize,
+    /// Batches may run concurrently: capture output and don't share stdin.
+    buffered: bool,
     exit_code: ExitCode,
 }
 
 impl CommandBuilder {
-    fn new(template: &CommandTemplate, limit: usize) -> io::Result<Self> {
+    fn new(template: &CommandTemplate, limit: usize, buffered: bool) -> io::Result<Self> {
         let mut pre_args = vec![];
         let mut path_arg = None;
         let mut post_args = vec![];
@@ -148,7 +272,7 @@ impl CommandBuilder {
             }
         }
 
-        let cmd = Self::new_command(&pre_args)?;
+        let cmd = Self::new_command(&pre_args, buffered)?;
 
         Ok(Self {
             pre_args,
@@ -157,22 +281,31 @@ impl CommandBuilder {
             cmd,
             count: 0,
             limit,
+            buffered,
             exit_code: ExitCode::Success,
         })
     }
 
-    fn new_command(pre_args: &[OsString]) -> io::Result<Command> {
+    fn new_command(pre_args: &[OsString], buffered: bool) -> io::Result<Command> {
         let mut cmd = Command::new(&pre_args[0]);
-        cmd.stdin(Stdio::inherit());
-        cmd.stdout(Stdio::inherit());
-        cmd.stderr(Stdio::inherit());
+        if buffered {
+            // stdout and stderr are captured by `Command::output()`.
+            cmd.stdin(Stdio::null());
+        } else {
+            cmd.stdin(Stdio::inherit());
+            cmd.stdout(Stdio::inherit());
+            cmd.stderr(Stdio::inherit());
+        }
         cmd.try_args(&pre_args[1..])?;
         Ok(cmd)
     }
 
-    fn push(&mut self, path: &Path, separator: Option<&str>) -> io::Result<()> {
+    /// Add `path` to the current batch. If the batch was full, it is returned (complete) and a
+    /// new one is started with `path`.
+    fn push(&mut self, path: &Path, separator: Option<&str>) -> io::Result<Option<Command>> {
+        let mut full = None;
         if self.limit > 0 && self.count >= self.limit {
-            self.finish()?;
+            full = self.finish()?;
         }
 
         let arg = self.path_arg.generate(path, separator);
@@ -180,25 +313,32 @@ impl CommandBuilder {
             .cmd
             .args_would_fit(iter::once(&arg).chain(&self.post_args))
         {
-            self.finish()?;
+            full = self.finish()?.or(full);
         }
 
         self.cmd.try_arg(arg)?;
         self.count += 1;
-        Ok(())
+        Ok(full)
     }
 
-    fn finish(&mut self) -> io::Result<()> {
-        if self.count > 0 {
-            self.cmd.try_args(&self.post_args)?;
-            if !self.cmd.status()?.success() {
-                self.exit_code = ExitCode::GeneralError;
-            }
-
-            self.cmd = Self::new_command(&self.pre_args)?;
-            self.count = 0;
+    /// Complete the current batch, if any, and start a new one.
+    fn finish(&mut self) -> io::Result<Option<Command>> {
+        if self.count == 0 {
+            return Ok(None);
         }
+        self.cmd.try_args(&self.post_args)?;
+        let next = Self::new_command(&self.pre_args, self.buffered)?;
+        self.count = 0;
+        Ok(Some(mem::replace(&mut self.cmd, next)))
+    }
 
+    /// Run a completed batch in the foreground and record its exit status.
+    fn run(&mut self, cmd: Option<Command>) -> io::Result<()> {
+        if let Some(mut cmd) = cmd
+            && !cmd.status()?.success()
+        {
+            self.exit_code = ExitCode::GeneralError;
+        }
         Ok(())
     }
 
@@ -482,5 +622,30 @@ mod tests {
         // absolute path that begins with RootDir, and the two slashes get combined together as
         // a single path separator during normalization.
         //check!("//server/share/path", "##server#share#path");
+    }
+
+    /// Batches that finish out of order are still emitted in the order they were assembled.
+    #[cfg(unix)]
+    #[test]
+    fn parallel_batches_are_emitted_in_assembly_order() {
+        let set = CommandSet::new_batch([[
+            "sh",
+            "-c",
+            // The first batch is the slowest.
+            "[ \"$1\" = a ] && sleep 0.5; echo \"$1\"",
+            "_",
+            "{}",
+        ]])
+        .unwrap();
+        let mut builders = vec![CommandBuilder::new(&set.commands[0], 1, true).unwrap()];
+        let paths = ["a", "b", "c", "d"].map(PathBuf::from);
+
+        let mut out = Vec::new();
+        let code = execute_batches_parallel(&mut builders, paths.into_iter(), None, 4, |o| {
+            out.extend_from_slice(&o.stdout)
+        });
+
+        assert_eq!(code, ExitCode::Success);
+        assert_eq!(String::from_utf8(out).unwrap(), "a\nb\nc\nd\n");
     }
 }

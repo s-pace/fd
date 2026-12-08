@@ -319,6 +319,7 @@ fn construct_config(mut opts: Opts) -> Result<Config> {
         min_depth: opts.min_depth(),
         prune: opts.prune,
         threads: opts.threads().get(),
+        parallel_batches: opts.threads.is_some_and(|n| n.get() > 1),
         max_buffer_time: opts.max_buffer_time,
         ls_colors,
         hyperlink,

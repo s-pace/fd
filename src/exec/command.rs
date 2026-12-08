@@ -55,6 +55,14 @@ impl OutputBuffer {
     }
 }
 
+/// Write the captured output of a finished command to this process's stdout and stderr.
+pub fn write_output(output: &std::process::Output) {
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    let _ = stdout.write_all(&output.stdout);
+    let _ = stderr.write_all(&output.stderr);
+}
+
 /// Executes a command.
 pub fn execute_commands<I: Iterator<Item = io::Result<Command>>>(
     cmds: I,

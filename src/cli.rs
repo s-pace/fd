@@ -515,7 +515,8 @@ pub struct Opts {
     /// the command given with -X is run again with remaining arguments.
     /// A batch size of zero means there is no limit (default), but note
     /// that batching might still happen due to OS restrictions on the
-    /// maximum length of command lines.
+    /// maximum length of command lines. Together with an explicit --threads
+    /// value greater than 1, batches are run in parallel.
     #[arg(
         long,
         value_name = "size",
@@ -958,6 +959,10 @@ impl clap::Args for Exec {
                 .long_help(
                     "Execute the given command once, with all search results as arguments.\n\
                      The order of the arguments is non-deterministic, and should not be relied upon.\n\
+                     If the command line gets too long (or --batch-size is given), the command is run\n\
+                     multiple times. These runs are sequential, unless --threads is given explicitly with\n\
+                     a value greater than 1: then up to that many run in parallel, and the output of\n\
+                     each run is buffered and printed in order, without interleaving.\n\
                      One of the following placeholders is substituted before the command is executed:\n  \
                        '{}':   path (of all search results)\n  \
                        '{/}':  basename\n  \

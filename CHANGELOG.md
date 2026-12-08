@@ -1,6 +1,7 @@
 # Upcoming release
 
 ## Features
+- Allow `--exec-batch`/`-X` batches to run in parallel when `--threads` is given explicitly with a value greater than one (e.g. together with `--batch-size`). The output of each batch is buffered and printed in the order the batches were assembled, see #1760
 - Allow `--strip-cwd-prefix` with explicit search paths, see #2113 (@pederbe)
 
 ## Bugfixes
